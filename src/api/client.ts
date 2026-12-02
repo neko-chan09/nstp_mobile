@@ -1,4 +1,5 @@
 import {FACE_PIPELINE_VERSION} from '../ml/facePipeline';
+import {resolveApiEndpoint} from './apiEndpoint';
 import {authEvents,AUTH_SESSION_EVENT} from "../lib/authEvents";
 import { getAuthSnapshot } from '../lib/offline/account';
 // src/api/client.ts
@@ -11,7 +12,7 @@ import {
   serializeFormData,
 } from "../lib/offline/outbox";
 
-const API_URL = process.env.EXPO_PUBLIC_API_URL;
+const API_URL = resolveApiEndpoint(process.env.EXPO_PUBLIC_API_URL);
 
 const api = axios.create({
   baseURL: API_URL,
@@ -27,6 +28,7 @@ const api = axios.create({
 // ============================================================
 api.interceptors.request.use(
   async (config) => {
+    if (!API_URL) throw Object.assign(new Error('This app is missing its server connection settings. Please install the updated APK.'), {code:'API_CONFIGURATION_ERROR'});
     try {
       const token = await SecureStore.getItemAsync("token");
       if (token && !config.headers.Authorization) {
@@ -198,6 +200,8 @@ export interface CheckInPayload {
 }
 
 export interface CheckInResponse {
+  verified?: boolean;
+  verification_policy?: string;
   match: boolean;
   message: string;
   confidence: number;

@@ -21,7 +21,10 @@ export default function OfflineReadiness({classId}:{classId?:number}){
  }});
  async function prepare(){if(lock.current||!user?.id)return;lock.current=true;setBusy(true);setNotice('');try{
   const auth=await getAuthSnapshot();if(!auth||auth.userId!==String(user.id))return;
-  await syncFaceData(user.id);
+  const report=await syncFaceData(user.id);
+  if(report.registrationRejected){setNotice(report.registrationRejected);return;}
+  if(report.readiness&&!report.readiness.ready){setNotice(report.readiness.message);return;}
+  if(!report.ok){setNotice('Offline setup could not be confirmed. Check the saved setup below and refresh online.');return;}
   let ids=classId?[classId]:((await api.get('/student/classes')).data.data||[]).map((c:any)=>c.id);
   if(!Array.isArray(ids))ids=[];
   let found=false;
@@ -33,7 +36,8 @@ export default function OfflineReadiness({classId}:{classId?:number}){
    if(Number(session?.class_id)!==Number(id))continue;
    await cacheClassSession(id,session,auth.userId);if(!found)await cacheActiveSession(session,auth.userId);found=true;
   }
-  setNotice(found?'Face and active session data refreshed on this phone.':'Face refresh finished. No active session is available to download.');
+  const current=await getAuthSnapshot();if(!current||current.token!==auth.token||current.userId!==auth.userId)return;
+  setNotice(found?'Confirmed face and active session saved on this phone. Check that setup says Ready before disconnecting.':'Face is saved. No active session is available to download yet.');
  }catch{setNotice('Could not refresh. Check your connection; saved data is checked below.')}finally{lock.current=false;setBusy(false);void q.refetch()}}
  const prepareRef=useRef(prepare);prepareRef.current=prepare;
  useEffect(()=>{if(online&&user?.id)void prepareRef.current()},[online,user?.id,classId]);

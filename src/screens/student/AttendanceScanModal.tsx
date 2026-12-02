@@ -1,3 +1,4 @@
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {faceAttendanceFeedback} from '../../utils/faceAttendanceFeedback';
 // src/screens/student/AttendanceScanModal.tsx
 import React, { useEffect, useRef, useState } from "react";
@@ -7,6 +8,7 @@ import {
   StyleSheet,
   Modal,
   ActivityIndicator,
+  ScrollView,
   TouchableOpacity,
   Alert,
 } from "react-native";
@@ -33,7 +35,7 @@ interface AttendanceScanModalProps {
   onError?: (message: string) => void;
 }
 
-type ScanStatus = "idle" | "scanning" | "processing" | "success" | "failed";
+type ScanStatus = "idle" | "scanning" | "processing" | "pending" | "success" | "failed";
 
 const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
   visible,
@@ -44,6 +46,7 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
   onError = (msg) => Alert.alert("Error", msg),
 }) => {
   const permission = useCameraPermission();
+  const insets = useSafeAreaInsets();
   const { user } = useAuth() as any;
 
   const [status, setStatus] = useState<ScanStatus>("idle");
@@ -52,6 +55,22 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
   const [attempts, setAttempts] = useState(0);
   const lastSubmitRef = useRef(0);
   const isSubmittingRef = useRef(false);
+  const captureContext = JSON.stringify([visible, user?.id, sessionData?.id, eventType]);
+  const generationRef = useRef({ key: captureContext, active: visible });
+  const timersRef = useRef(new Set<ReturnType<typeof setTimeout>>());
+  // Invalidate before effects run so an old promise cannot update a new scan.
+  if (generationRef.current.key !== captureContext) {
+    generationRef.current = { key: captureContext, active: false };
+  }
+  const clearTimers = () => {
+    timersRef.current.forEach(clearTimeout);
+    timersRef.current.clear();
+  };
+  const closeModal = () => {
+    generationRef.current.active = false;
+    clearTimers();
+    onClose();
+  };
 
   useEffect(() => {
     if (visible && !permission.hasPermission) {
@@ -60,17 +79,27 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
   }, [visible, permission.hasPermission]);
 
   useEffect(() => {
+    const generation = generationRef.current;
+    generation.active = visible;
+    clearTimers();
+    isSubmittingRef.current = false;
+    lastSubmitRef.current = 0;
     if (visible) {
       setStatus("scanning");
       setMessage("Position your face in the frame");
       setError(null);
       setAttempts(0);
-      isSubmittingRef.current = false;
-      lastSubmitRef.current = 0;
     }
-  }, [visible]);
+    return () => {
+      generation.active = false;
+      clearTimers();
+    };
+  }, [captureContext]);
 
   const handleEmbedding = async (embedding: Float32Array) => {
+    const generation = generationRef.current;
+    const isCurrent = () => generationRef.current === generation && generation.active;
+    if (!isCurrent() || generation.key !== captureContext || status !== "scanning") return;
     if (!sessionData?.class_id) return;
     if (isSubmittingRef.current) return;
 
@@ -78,6 +107,14 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
     if (now - lastSubmitRef.current < 1500) return;
     lastSubmitRef.current = now;
     isSubmittingRef.current = true;
+    const scheduleCurrent = (callback: () => void, delay: number) => {
+      if (!isCurrent()) return;
+      const timer = setTimeout(() => {
+        timersRef.current.delete(timer);
+        if (isCurrent()) callback();
+      }, delay);
+      timersRef.current.add(timer);
+    };
 
     setStatus("processing");
     setMessage("Verifying your face…");
@@ -99,6 +136,7 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
           timeoutMs: 20000,
           geofenceRadius: Number(sessionData?.geofence_radius) || undefined,
         });
+        if (!isCurrent()) return;
 
         if (!loc.ok) {
           const human = describeLocationFailure(loc.reason, loc.accuracy);
@@ -108,8 +146,7 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
           setAttempts((a) => a + 1);
 
           // Longer cooldown for GPS failures — user needs to move
-          setTimeout(() => {
-            if (!visible) return;
+          scheduleCurrent(() => {
             setStatus("scanning");
             setMessage("Position your face in the frame");
             setError(null);
@@ -129,7 +166,8 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
         }
       }
 
-      // Online -> server verifies. Offline -> verified on-device and queued for sync.
+      if (!isCurrent()) return;
+      // Only a server decision can accept identity and attendance.
       const response = await submitCheckIn({
         eventType,
         capturedAt: now,
@@ -143,19 +181,26 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
             ? { latitude, longitude, accuracy }
             : undefined,
       });
+      if (!isCurrent()) return;
 
       // ============================================================
       // Handle response
       // ============================================================
+      if (response?.queued === true) {
+        setStatus("pending");
+        setMessage("Scan saved for server verification. Identity and attendance have not been accepted yet.");
+        setError(null);
+        return;
+      }
       if (response?.match === true) {
         setStatus("success");
-        setMessage(response.queued ? "Saved offline - pending server face verification" : response.data?.review_status === "pending" ? "Saved - Pending faculty approval" : "Face matched - attendance recorded");
-        // Queued check-ins are marked as done by the sync once the server accepts them.
-        if (sessionData?.id && !response.queued && eventType!=="time_out") {
+        setMessage(response.data?.review_status === "pending" ? "Saved - Pending faculty approval" : "Face matched - attendance recorded");
+        if (sessionData?.id && eventType!=="time_out") {
           await attendanceCache.markCheckedIn(sessionData.id,user?.id);
+          if (!isCurrent()) return;
         }
         onSuccess(response.data);
-        setTimeout(onClose, 1400);
+        if (isCurrent()) scheduleCurrent(closeModal, 1400);
         return;
       }
 
@@ -173,8 +218,7 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
         setError(response.message);
         setAttempts((a) => a + 1);
 
-        setTimeout(() => {
-          if (!visible) return;
+        scheduleCurrent(() => {
           setStatus("scanning");
           setMessage("Position your face in the frame");
         }, 3500);
@@ -187,12 +231,12 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
         faceAttendanceFeedback(response,user),
       );
       setAttempts((a) => a + 1);
-      setTimeout(() => {
-        if (!visible) return;
+      scheduleCurrent(() => {
         setStatus("scanning");
         setMessage("Position your face in the frame");
       }, response?.code === 'FACE_NOT_MATCHED' ? 5000 : 2000);
     } catch (err: any) {
+      if (!isCurrent()) return;
       const msg =
         err?.response?.data?.message || err?.message || "Check-in failed";
       setStatus("failed");
@@ -200,20 +244,21 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
       setMessage("Could not verify face");
       setAttempts((a) => a + 1);
       onError(msg);
-      setTimeout(() => {
-        if (!visible) return;
+      scheduleCurrent(() => {
         setStatus("scanning");
         setMessage("Position your face in the frame");
         setError(null);
       }, 2200);
     } finally {
-      isSubmittingRef.current = false;
+      if (isCurrent()) isSubmittingRef.current = false;
     }
   };
 
+  const [previewSize,setPreviewSize] = useState({width:0,height:0});
   const { device, frameOutput, livenessPrompt } = useFaceRecognition({
     mode: "recognize",
-    captureOwner: user?.id,
+    captureOwner: captureContext,
+    previewSize,
     autoScan: visible && status === "scanning",
     minIntervalMs: 500,
     onEmbedding: handleEmbedding,
@@ -238,7 +283,7 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
             >
               <Text style={styles.primaryBtnText}>Grant Permission</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={onClose}>
+            <TouchableOpacity onPress={closeModal}>
               <Text style={styles.cancelText}>Cancel</Text>
             </TouchableOpacity>
           </View>
@@ -253,31 +298,20 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
     idle: colors.gray[500],
     scanning: colors.primary[500],
     processing: colors.yellow[500],
+    pending: colors.yellow[500],
     success: colors.green[500],
     failed: colors.red[500],
   }[status];
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={styles.container}>
+    <Modal visible={visible} animationType="slide" onRequestClose={closeModal}>
+      <View style={styles.container} onLayout={event => setPreviewSize(event.nativeEvent.layout)}>
         <Camera
           style={StyleSheet.absoluteFill}
           device={device}
           isActive={visible}
-          outputs={[frameOutput]}
+          outputs={[frameOutput]} resizeMode="cover"
         />
-
-        <View style={styles.topBar}>
-          <TouchableOpacity
-            style={styles.closeBtn}
-            onPress={onClose}
-            disabled={status === "processing"}
-          >
-            <Ionicons name="close" size={22} color="#fff" />
-          </TouchableOpacity>
-          <Text style={styles.topTitle}>{eventType==="time_out"?"Attendance Time-out":"Attendance Time-in"}</Text>
-          <View style={{ width: 40 }} />
-        </View>
 
         <View style={styles.centerOverlay} pointerEvents="none">
           <View
@@ -287,6 +321,8 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
                 borderColor:
                   status === "failed"
                     ? colors.red[500]
+                    : status === "pending"
+                    ? colors.yellow[500]
                     : status === "success"
                     ? colors.green[500]
                     : "rgba(255,255,255,0.85)",
@@ -300,24 +336,41 @@ const AttendanceScanModal: React.FC<AttendanceScanModalProps> = ({
                 color={colors.green[500]}
               />
             )}
+            {status === "pending" && (
+              <Ionicons name="time-outline" size={72} color={colors.yellow[500]} />
+            )}
           </View>
         </View>
 
-        <View style={styles.bottomBar}>
+        <View style={[styles.topHud,{paddingTop:insets.top+8}]}>
+        <View style={styles.topBar}>
+          <TouchableOpacity
+            style={styles.closeBtn}
+            onPress={closeModal}
+            disabled={status === "processing"}
+          >
+            <Ionicons name="close" size={22} color="#fff" />
+          </TouchableOpacity>
+          <Text style={styles.topTitle}>{eventType==="time_out"?"Attendance Time-out":"Attendance Time-in"}</Text>
+          <View style={{ width: 40 }} />
+        </View>
+
+        <ScrollView style={{maxHeight: Math.max(96,(previewSize.height-320)/2-insets.top-80)}} contentContainerStyle={styles.messageArea}>
           <View style={[styles.pill, { borderColor: statusColor }]}>
             {status === "processing" && (
               <ActivityIndicator size="small" color={statusColor} />
             )}
-            <Text style={styles.pillText}>{status === "scanning" ? livenessPrompt : message}</Text>
+            <Text accessibilityLiveRegion="polite" style={styles.pillText}>{status === "scanning" ? livenessPrompt : message}</Text>
           </View>
-          {attempts > 0 && status !== "success" && (
+          {attempts > 0 && status !== "success" && status !== "pending" && (
             <Text style={styles.attemptsText}>Attempt {attempts + 1}</Text>
           )}
           {error && (
-            <Text style={styles.errorText} numberOfLines={3}>
+            <Text style={styles.errorText}>
               {error}
             </Text>
           )}
+        </ScrollView>
         </View>
       </View>
     </Modal>
@@ -353,12 +406,8 @@ const styles = StyleSheet.create({
   },
   primaryBtnText: { color: "#fff", fontWeight: "600" },
   cancelText: { color: colors.gray[500], marginTop: spacing.sm },
+  topHud: {position:"absolute",top:0,left:0,right:0,zIndex:2,paddingHorizontal:16,paddingBottom:8},
   topBar: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    paddingTop: 52,
     paddingBottom: spacing.md,
     paddingHorizontal: spacing.md,
     flexDirection: "row",
@@ -388,11 +437,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  bottomBar: {
-    position: "absolute",
-    bottom: 40,
-    left: 20,
-    right: 20,
+  messageArea: {
+    paddingTop: 8,
     alignItems: "center",
     gap: 8,
   },
@@ -402,15 +448,19 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 16,
     paddingVertical: 10,
-    borderRadius: 24,
+    borderRadius: 16,
+    width: "100%",
     borderWidth: 1.5,
-    backgroundColor: "rgba(0,0,0,0.65)",
+    backgroundColor: "rgba(0,0,0,0.85)",
   },
-  pillText: { color: "#fff", fontSize: 14, fontWeight: "500" },
+  pillText: { flex:1, color: "#fff", fontSize: 17, lineHeight:24, textAlign:"center", fontWeight: "600" },
   attemptsText: { color: "rgba(255,255,255,0.6)", fontSize: 12 },
   errorText: {
+    backgroundColor: "rgba(0,0,0,0.85)",
+    borderRadius: 12,
+    paddingVertical: 10,
     color: colors.red[300],
-    fontSize: 12,
+    fontSize: 14,
     textAlign: "center",
     paddingHorizontal: 12,
   },

@@ -1,5 +1,7 @@
 import {getModel} from '../../ml/faceEmbedding';
 import { registerFace } from '../../lib/offline/faceSync';
+import IdentityVerificationGate from '../../components/IdentityVerificationGate';
+import type {IdentityVerification} from '../../lib/identityVerification';
 // src/screens/student/FaceRegistrationScreen.tsx
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -45,14 +47,16 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
   const [permissionDenied, setPermissionDenied] = useState(false);
 
   const { user, refreshUser } = useAuth() as any;
+  const [identityApproval,setIdentityApproval]=useState<{owner:string;status:IdentityVerification}|null>(null);
+  const identityApproved=identityApproval?.owner===String(user?.id)&&identityApproval.status.status==='approved';
 
   useEffect(() => {
-    if (hasPermission) return;
+    if (hasPermission || !identityApproved) return;
     (async () => {
       const granted = await requestPermission();
       if (!granted) setPermissionDenied(true);
     })();
-  }, [hasPermission, requestPermission]);
+  }, [hasPermission, requestPermission,identityApproved]);
 
   const [stepIndex, setStepIndex] = useState(0);
   const [captured, setCaptured] = useState<
@@ -79,7 +83,7 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
     let cancelled = false;
     (async () => {
       try {
-        const res = await api.get("/student/face-status");
+        const res = await api.get("/student/face-status", {timeout:6000});
         if (!cancelled) {setAlreadyRegistered(!!res.data?.data?.has_face);setReviewRequired(!!res.data?.data?.needs_review);}
       } catch {
         // If the check fails, let the server (409) be the final guard.
@@ -97,15 +101,18 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
   const lastCaptureAtRef = useRef(0);
   useEffect(()=>{setStepIndex(0);setCaptured({});setScanNotice('');setAlreadyRegistered(false);setChecking(true);lastCaptureAtRef.current=0;},[user?.id]);
 
+  const [previewSize,setPreviewSize] = useState({width:0,height:0});
   const { device, frameOutput, isScanning, livenessPrompt } = useFaceRecognition({
     mode: "register",
     captureOwner: user?.id,
-    autoScan: modelReady && !allCaptured && !checking && !alreadyRegistered && !saving && !scanNotice,
+    previewSize,
+    autoScan: identityApproved && modelReady && !allCaptured && !alreadyRegistered && !saving,
     targetPose:
-      allCaptured || checking || alreadyRegistered ? null : currentStep!.pose,
+      !identityApproved || allCaptured || alreadyRegistered ? null : currentStep!.pose,
     onPoseChange: setDetectedPose,
     onOvalStateChange: setFaceInOval,
     onCaptured: (embedding) => {
+      if(!identityApproved)return;
       const now = Date.now();
       if (now - lastCaptureAtRef.current < CAPTURE_COOLDOWN_MS) return;
       lastCaptureAtRef.current = now;
@@ -131,6 +138,7 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
   }, [allCaptured]);
 
   const handleSave = useCallback(async () => {
+    if(!identityApproved){setCaptured({});setStepIndex(0);return;}
     const { front, left, right } = captured;
     if (!front || !left || !right) return;
 
@@ -144,12 +152,17 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
       // Registration is already confirmed. Profile refresh must not delay success.
       void Promise.resolve(refreshUser?.()).catch(() => {});
 
-      Alert.alert("Success", registration === "saved_offline" ? "Your scans are saved on this phone. Connect to the internet to finish registration and check that this face is not linked to another account." : "Face registered successfully and saved for offline use.", [
+      Alert.alert(registration === "saved_offline" ? "Registration pending" : "Registration confirmed", registration === "saved_offline" ? "Your scans are saved on this phone, but registration is not finished. Connect online to confirm your identity and prepare offline attendance. These pending scans cannot be used as a registered face yet." : "Face registered successfully and saved for offline use. Open your class and refresh offline setup to download the attendance session before disconnecting.", [
         { text: "OK", onPress: () => navigation.goBack() },
       ]);
     } catch (err: any) {
+      if(err?.response?.data?.code==='IDENTITY_APPROVAL_REQUIRED'){
+        setIdentityApproval(null);setCaptured({});setStepIndex(0);lastCaptureAtRef.current=0;
+        Alert.alert('Faculty approval required',err.response.data.message||'Please refresh your identity approval with your assigned faculty.');
+        return;
+      }
       // Already registered: do NOT retry, just tell the user and leave.
-      if (err?.response?.status === 409 && !['FACE_ALREADY_LINKED','FACE_PIPELINE_REVIEW_REQUIRED','FACE_TEMPLATE_REVIEW_REQUIRED'].includes(err?.response?.data?.code)) {
+      if (err?.response?.status === 409 && !['ACCOUNT_CHANGED','FACE_NOT_MATCHED','FACE_ALREADY_LINKED','FACE_PIPELINE_REVIEW_REQUIRED','FACE_TEMPLATE_REVIEW_REQUIRED'].includes(err?.response?.data?.code)) {
         setAlreadyRegistered(true);
         void Promise.resolve(refreshUser?.()).catch(() => {});
         Alert.alert(
@@ -171,7 +184,7 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
     } finally {
       setSaving(false);
     }
-  }, [captured, navigation, refreshUser, user?.id]);
+  }, [captured, navigation, refreshUser, user?.id,identityApproved]);
 
   const handleStartOver = () => {
     setScanNotice("");
@@ -182,19 +195,9 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
     lastCaptureAtRef.current = 0;
   };
 
+  if(!identityApproved&&!alreadyRegistered)return <IdentityVerificationGate userId={user?.id} onApproved={status=>setIdentityApproval({owner:String(user?.id),status})} onBack={()=>navigation.goBack()}/>;
   if(modelError)return <View style={styles.center}><Text style={styles.centerText}>{modelError}</Text><Pressable style={styles.secondaryButton} onPress={warmModel}><Text style={styles.buttonText}>Retry scanner</Text></Pressable></View>;
   if(!modelReady&&!alreadyRegistered)return <View style={styles.center}><ActivityIndicator color="#fff" size="large"/><Text style={styles.centerText}>Preparing face scanner…</Text></View>;
-  if (checking) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator color="#fff" size="large" />
-        <Text style={[styles.centerText, { marginTop: 12 }]}>
-          Checking face registration...
-        </Text>
-      </View>
-    );
-  }
-
   if (alreadyRegistered) {
     return (
       <View style={styles.center}>
@@ -251,13 +254,13 @@ const FaceRegistrationScreen: React.FC<{ navigation: any }> = ({
     : "rgba(255,255,255,0.5)";
 
   return (
-    <View style={styles.container}>
+    <View style={styles.container} onLayout={event => setPreviewSize(event.nativeEvent.layout)}>
       <StatusBar barStyle="light-content" />
       <Camera
         style={StyleSheet.absoluteFill}
         device={device}
         isActive
-        outputs={[frameOutput]}
+        outputs={[frameOutput]} resizeMode="cover"
       />
 
       {/* Oval guide overlay */}

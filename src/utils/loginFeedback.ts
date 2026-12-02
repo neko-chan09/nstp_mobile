@@ -1,6 +1,7 @@
 export const validLoginEmail = (value: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 
 export function loginErrorMessage(error: any, student = false): string {
+  if (error?.code === 'API_CONFIGURATION_ERROR') return 'This app is missing its server connection settings. Please install the updated APK.';
   const status = error?.response?.status ?? error?.status;
   const data = error?.response?.data ?? error?.data;
   if (status === 401) return student

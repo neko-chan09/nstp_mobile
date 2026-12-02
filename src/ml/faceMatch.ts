@@ -1,3 +1,4 @@
+export const FACE_ATTENDANCE_POLICY='identity-margin-v1';
 // src/ml/faceMatch.ts
 // On-device matching + compact (int16) embedding codec.
 import type { FacePose } from "../types/face";

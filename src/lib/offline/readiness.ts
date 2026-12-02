@@ -1,14 +1,16 @@
+import {assessFaceTemplateReadiness} from './faceReadiness';
+import {attendanceWindow} from './attendanceWindow';
 export interface ReadinessInput {now:number;template:{source:string;confirmedAt:number}|null;session:any;classId?:number;camera:boolean;gpsPermission:boolean;gpsEnabled:boolean;model:boolean}
 export function assessReadiness(input:ReadinessInput){
  const {now,template,session}=input;const reasons:string[]=[];
- if(!template||template.source!=='server')reasons.push('Register your face and confirm it online.');
- else if(!Number.isFinite(template.confirmedAt)||now-template.confirmedAt>7*86400000||now-template.confirmedAt< -120000)reasons.push('Refresh your saved face template online.');
+ const face=assessFaceTemplateReadiness(template,now);
+ if(!face.ready)reasons.push(face.message);
  if(!session?.id||!session.class_id||(input.classId&&Number(session.class_id)!==input.classId))reasons.push('Download an attendance session for this class.');
  else {
   const start=Date.parse(session.scheduled_start||session.start_time),end=Date.parse(session.scheduled_end||session.end_time);
   if(session.status==='cancelled'||!Number.isFinite(start)||!Number.isFinite(end)||end<start)reasons.push('Download valid session details.');
   else if(now<start)reasons.push('The downloaded session has not started yet.');
-  else if(now-start>7*86400000)reasons.push('Refresh the attendance session online.');
+  else if(!attendanceWindow(session,now).available)reasons.push('This session closed for new scans at midnight Philippine time.');
   if(session.require_location){
    if(!input.gpsPermission)reasons.push('Allow precise location in app settings.');
    if(!input.gpsEnabled)reasons.push('Turn on device location services.');

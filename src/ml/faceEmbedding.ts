@@ -7,6 +7,8 @@ import { Asset } from "expo-asset";
 // SDK 54+: legacy API. On older SDKs change to: import * as FileSystem from "expo-file-system";
 import * as FileSystem from "expo-file-system/legacy";
 
+export const FACE_MODEL_FINGERPRINT = 'd1dfe2401c82bfc669c1eabc2b4e8710';
+const MODEL_BYTES = 5243108;
 const INPUT_SIZE = 112;
 const EMBEDDING_SIZE = 192;
 const EXPECTED_INPUT_VALUES = INPUT_SIZE * INPUT_SIZE * 3; // 37632
@@ -27,72 +29,31 @@ let modelPromise: Promise<TensorflowModel> | null = null;
 // a real file:// path and load from there.
 // ============================================================
 async function resolveModelUri(): Promise<string> {
-  const asset = Asset.fromModule(MODEL_ASSET);
+  const asset=Asset.fromModule(MODEL_ASSET);
   await asset.downloadAsync();
-
-  const isUrl = (u?: string | null): u is string =>
-    !!u && /^(file|http|https):\/\//.test(u);
-
-  // 1) Already a proper file:// URL (typical after downloadAsync)
-  if (asset.localUri && asset.localUri.startsWith("file://")) {
-    return asset.localUri;
-  }
-
-  // 2) Dev server http(s) URL: works as-is
-  if (isUrl(asset.uri) && asset.uri.startsWith("http")) {
-    return asset.uri;
-  }
-
-  // 3) Copy to cache so we have a guaranteed file:// path
-  const dest = `${FileSystem.cacheDirectory}mobilefacenet.tflite`;
-  const info = await FileSystem.getInfoAsync(dest);
-  if (info.exists && (info as any).size > 0) return dest;
-
-  const source = asset.localUri ?? asset.uri;
-  if (!source) throw new Error("Model asset has no uri");
-
-  if (source.startsWith("http")) {
-    const res = await FileSystem.downloadAsync(source, dest);
-    return res.uri;
-  }
-  await FileSystem.copyAsync({ from: source, to: dest });
+  const valid=async(uri:string)=>{
+    const info=await FileSystem.getInfoAsync(uri,{md5:true});
+    return info.exists && info.size===MODEL_BYTES && String((info as any).md5).toLowerCase()===FACE_MODEL_FINGERPRINT;
+  };
+  if(asset.localUri?.startsWith('file://')&&await valid(asset.localUri))return asset.localUri;
+  if(!FileSystem.cacheDirectory)throw new Error('Face model cache is unavailable.');
+  const dest=`${FileSystem.cacheDirectory}mobilefacenet-${FACE_MODEL_FINGERPRINT}.tflite`;
+  if(await valid(dest))return dest;
+  const source=asset.localUri??asset.uri;
+  if(!source)throw new Error('Bundled face model was not found.');
+  const existing=await FileSystem.getInfoAsync(dest);
+  if(existing.exists)await FileSystem.deleteAsync(dest,{idempotent:true});
+  if(source.startsWith('http'))await FileSystem.downloadAsync(source,dest);
+  else if(source.startsWith('file://'))await FileSystem.copyAsync({from:source,to:dest});
+  else throw new Error('Bundled face model has no readable file path.');
+  if(!await valid(dest))throw new Error('Face model differs from this app build. Install the correct APK; no face was verified.');
   return dest;
 }
 
 async function loadFromBestSource(): Promise<TensorflowModel> {
-  const errors: string[] = [];
-
-  // Attempt 1: resolved file:// / http URL
-  try {
-    const uri = await resolveModelUri();
-    console.log("[FE] loading model from", uri);
-    return await loadTensorflowModel({ url: uri }, []);
-  } catch (e) {
-    errors.push(`resolved-uri: ${(e as Error)?.message}`);
-    console.warn("[FE] attempt 1 failed:", (e as Error)?.message);
-  }
-
-  // Attempt 2: native Android assets folder
-  // (needs android/app/src/main/assets/mobilefacenet.tflite)
-  try {
-    console.log("[FE] loading model from android_asset");
-    return await loadTensorflowModel(
-      { url: "file:///android_asset/mobilefacenet.tflite" },
-      [],
-    );
-  } catch (e) {
-    errors.push(`android_asset: ${(e as Error)?.message}`);
-    console.warn("[FE] attempt 2 failed:", (e as Error)?.message);
-  }
-
-  // Attempt 3: raw require (works in dev builds)
-  try {
-    return await loadTensorflowModel(MODEL_ASSET, []);
-  } catch (e) {
-    errors.push(`require: ${(e as Error)?.message}`);
-  }
-
-  throw new Error(errors.join(" | "));
+  // Never reuse an unversioned cached model or an unrelated Android asset.
+  const uri=await resolveModelUri();
+  return await loadTensorflowModel({url:uri},[]);
 }
 
 // ============================================================

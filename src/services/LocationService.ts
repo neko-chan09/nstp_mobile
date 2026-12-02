@@ -5,7 +5,7 @@ import * as TaskManager from "expo-task-manager";
 import { Platform } from "react-native";
 import { getAuthSnapshot } from "../lib/offline/account";
 import { api } from "../api/client";
-import { acquireGPS, usableGPSFix, GPSFailure } from "../utils/gps";
+import { acquireGPS, usableGPSFix, GPSFailure, rememberGPSFix, CHECK_IN_MAX_AGE_MS } from "../utils/gps";
 let foregroundSubscription: Location.LocationSubscription | null = null;
 let trackingGeneration = 0;
 import {shouldUploadFix,type MonitorFix} from "../utils/liveLocationPolicy";
@@ -19,7 +19,7 @@ const LOCATION_TASK_NAME = "BACKGROUND_LOCATION_TASK";
 // ============================================================
 // TUNABLES — adjust if you need different behaviour
 // ============================================================
-/** Accuracy (in metres) considered "good enough" for a one-shot check-in */
+/** Preferred accuracy; a valid sample within the acceptance ceiling returns immediately. */
 const TARGET_ACCURACY_METERS = 10;
 /** Hard timeout (ms) for a single one-shot fix attempt */
 const ONE_SHOT_TIMEOUT_MS = 20000;
@@ -48,6 +48,7 @@ if (!__DEV__ || Platform.OS === "ios") {
 
       // Take the most recent fix
       const location = [...locations].sort((a,b) => b.timestamp-a.timestamp)[0];
+      rememberGPSFix(location);
       const { latitude, longitude, accuracy } = location.coords;
 
       // --- Accuracy gate ---
@@ -128,16 +129,19 @@ export async function ensureForegroundPermission(): Promise<boolean> {
  */
 export async function getLastKnownLocation(): Promise<Location.LocationObject | null> {
   try {
-    return await Location.getLastKnownPositionAsync({
-      maxAge: 60_000, // only accept if ≤1 min old
+    const fix = await Location.getLastKnownPositionAsync({
+      maxAge: CHECK_IN_MAX_AGE_MS,
       requiredAccuracy: MAX_ACCEPTABLE_ACCURACY,
     });
+    if (!fix || !usableGPSFix(fix, CHECK_IN_MAX_AGE_MS) || fix.coords.accuracy! > MAX_ACCEPTABLE_ACCURACY) return null;
+    rememberGPSFix(fix);
+    return fix;
   } catch {
     return null;
   }
 }
 
-/** Acquire fresh, validated samples under a cancellable watcher deadline. */
+/** Reuse a validated <=5s fix or acquire one under a shared watcher deadline. */
 export async function getAccurateLocation(opts?: {
   targetAccuracy?: number; maxAcceptable?: number; timeoutMs?: number; geofenceRadius?: number;
 }): Promise<
@@ -225,6 +229,7 @@ export const LocationService = {
         },
         async (location) => {
           if (generation !== trackingGeneration) return;
+          rememberGPSFix(location);
           const { latitude, longitude, accuracy } = location.coords;
 
           // --- Accuracy gate ---

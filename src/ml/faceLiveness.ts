@@ -1,14 +1,15 @@
 // Interactive camera check, not a certified presentation-attack detector.
-export interface FaceObservation { count:number; trackingId?:number; yaw:number; leftEye?:number; rightEye?:number; centered:boolean; at:number }
+export interface FaceObservation { count:number; trackingId?:number; yaw:number; leftEye?:number; rightEye?:number; centered:boolean; guidance?:string; at:number }
 export type LiveStep='center'|'blink'|'reopen'|'passed';
 export class FaceLiveness {
   step:LiveStep='center';private identity:number|undefined;private started=0;private hold=0;private last=0;private closed=0;private passedAt=0;private hint='';
+  private eyesOpen=false;
   constructor(private mode:'register'|'recognize'='recognize'){}
-  reset(hint=''){this.step='center';this.identity=undefined;this.started=0;this.hold=0;this.last=0;this.closed=0;this.passedAt=0;this.hint=hint}
-  get prompt(){return this.hint||({center:'Look at the camera with your eyes open',blink:'Blink naturally once',reopen:'Open your eyes',passed:this.mode==='register'?'Follow the selected pose':'Blink checked. Hold still'}[this.step])}
+  reset(hint=''){this.step='center';this.identity=undefined;this.started=0;this.hold=0;this.last=0;this.closed=0;this.passedAt=0;this.hint=hint;this.eyesOpen=false}
+  get prompt(){return this.hint||({center:'Look straight ahead with both eyes open',blink:'Blink once, then open your eyes',reopen:'Open both eyes and keep looking at the camera',passed:this.mode==='register'?'Follow the selected pose':'Blink complete. Keep your eyes open and hold still'}[this.step])}
   observe(o:FaceObservation):boolean {
     if(!Number.isFinite(o.at)||o.at<=this.last)return false;
-    if(o.count!==1||!o.centered||!Number.isFinite(o.yaw)||!Number.isFinite(o.trackingId)){this.reset(o.count>1?'Only one face should be visible':'Center your face in the frame');return false}
+    if(o.count!==1||!o.centered||!Number.isFinite(o.yaw)||!Number.isFinite(o.trackingId)){this.reset(o.count>1?'Only one face should be visible':o.guidance||'Center your face in the frame');return false}
     if(this.identity!==undefined&&(this.identity!==o.trackingId||o.at-this.last>3500))this.reset('Keep the same face in view');
     this.identity=o.trackingId;this.last=o.at;
     if(this.mode==='register'){this.step='passed';this.passedAt=o.at;this.hint='';return true}
@@ -17,6 +18,7 @@ export class FaceLiveness {
     if(!this.started)this.started=o.at;
     if(o.at-this.started>10000&&this.step!=='passed'){this.reset('Blink not detected. Look ahead and try again.');return false}
     const open=o.leftEye!>=.65&&o.rightEye!>=.65,closed=o.leftEye!<=.35&&o.rightEye!<=.35;
+    this.eyesOpen=open;
     if(this.step==='center'){
       if(!open){this.hold=0;return false}
       if(!this.hold)this.hold=o.at;
@@ -27,9 +29,10 @@ export class FaceLiveness {
       if(open&&o.at-this.closed>=50){this.step='passed';this.passedAt=o.at;this.hint=''}
     }
     if(this.step==='passed'&&o.at-this.passedAt>8000){this.reset('Capture expired. Blink again to retry.');return false}
-    return this.step==='passed';
+    if(this.step==='passed'){this.hint=open?'':'Keep both eyes open for the scan';return open}
+    return false;
   }
-  permits(trackingId:number|undefined,now:number){return this.step==='passed'&&trackingId===this.identity&&now>=this.last&&now-this.last<=3500&&now-this.passedAt<=8000}
+  permits(trackingId:number|undefined,now:number){return this.step==='passed'&&(this.mode==='register'||this.eyesOpen)&&trackingId===this.identity&&now>=this.last&&now-this.last<=3500&&now-this.passedAt<=8000}
 }
 
 export function captureQuality(rgb:Uint8Array):boolean {

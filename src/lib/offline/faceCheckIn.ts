@@ -1,3 +1,4 @@
+import {assessFaceTemplateReadiness} from './faceReadiness';
 import {attendanceWindow} from './attendanceWindow';
 import {FACE_PIPELINE_VERSION} from '../../ml/facePipeline';
 import {savePair,readPair,clockSuspect,type AttendanceEvent} from './attendancePairs';
@@ -7,12 +8,12 @@ import {getAuthSnapshot} from './account';
 // Drop-in replacement for studentApi.checkIn(). Returns the same response shape
 // the screens already handle ({ match, confidence, message, location_status, data }).
 import { studentApi } from "../../api/client";
-import { matchTemplate, OFFLINE_MATCH_THRESHOLD, encodeEmbedding } from "../../ml/faceMatch";
+import { matchTemplate, OFFLINE_MATCH_THRESHOLD, encodeEmbedding, FACE_ATTENDANCE_POLICY } from "../../ml/faceMatch";
 import { loadTemplate, updateQueue, getQueue, notifyFaceState } from "./faceStore";
 import { isNetworkError, isOnline } from "./faceSync";
 
 /** Offline verification is only allowed this long after the server last confirmed the face. */
-export const MAX_OFFLINE_DAYS = 7;
+export {MAX_OFFLINE_DAYS} from './faceReadiness';
 
 export interface SubmitCheckInInput {
   eventType?:AttendanceEvent;
@@ -70,6 +71,7 @@ export async function submitCheckIn(input: SubmitCheckInInput): Promise<any> {
       } as any,{headers:{Authorization:`Bearer ${auth.token}`}});
       const activeAuth=await getAuthSnapshot();
       if(!activeAuth||activeAuth.userId!==auth.userId||activeAuth.token!==auth.token)throw new Error('Account changed. Scan again on the correct account.');
+      if(result?.match===true&&(result.verified!==true||result.verification_policy!==FACE_ATTENDANCE_POLICY))throw Object.assign(new Error('The attendance service needs the latest verification update. Ask the NSTP office to deploy it before scanning again.'),{response:{status:409,data:{code:'FACE_SERVICE_UPDATE_REQUIRED',message:'The attendance service needs an update. No scan was accepted by this app.'}}});
       if(result?.match===true&&input.sessionId!=null){await savePair(input.userId,input.sessionId,input.eventType||'time_in',result.data,Date.now(),'accepted');if(input.eventType!=='time_out')await attendanceCache.markCheckedIn(input.sessionId,input.userId)}
       return {...result,match:result?.match===true};
     } catch (err) {
@@ -106,19 +108,8 @@ async function verifyOffline(input: SubmitCheckInInput) {
   }
 
   const tpl = await loadTemplate(userId);
-  if (!tpl || tpl.source !== "server") {
-    throw new Error(
-      "Connect to the internet to finish face registration before taking offline attendance.",
-    );
-  }
-  {
-    const ageDays = (Date.now() - tpl.confirmedAt) / 86400000;
-    if (!Number.isFinite(ageDays) || ageDays < -2 / 1440 || ageDays > MAX_OFFLINE_DAYS) {
-      throw new Error(
-        `Offline verification expired (last confirmed ${Math.floor(ageDays)} days ago). Connect to the internet to refresh it.`,
-      );
-    }
-  }
+  const readiness = assessFaceTemplateReadiness(tpl);
+  if (!readiness.ready || !tpl) throw new Error(readiness.message);
 
   const { score } = matchTemplate(embedding, tpl.poses);
   if (score < OFFLINE_MATCH_THRESHOLD) {
@@ -182,11 +173,13 @@ async function verifyOffline(input: SubmitCheckInInput) {
       },
     ]);
   }
-  if(sessionId!=null){await savePair(userId,sessionId,eventType,{},existing?.capturedAt??capturedAt,'pending');if(eventType==='time_in')await attendanceCache.markCheckedIn(sessionId,userId)}
+  if(sessionId!=null){await savePair(userId,sessionId,eventType,{},existing?.capturedAt??capturedAt,'pending')}
   notifyFaceState();
 
   return {
-    match: true,
+    match: false,
+    verified: false,
+    code: 'FACE_PENDING_SERVER',
     queued: true,
     offline: true,
     confidence: score,

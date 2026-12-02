@@ -1,3 +1,4 @@
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {faceAttendanceFeedback} from '../../utils/faceAttendanceFeedback';
 import OfflineReadiness from "../../components/attendance/OfflineReadiness";
 import StudentAttendanceRecords from "../../components/attendance/StudentAttendanceRecords";
@@ -63,6 +64,7 @@ interface AttendanceLog {
 
 const AttendanceScreen: React.FC = ({ navigation }: any) => {
   const queryClient = useQueryClient();
+  const insets = useSafeAreaInsets();
   const { user } = useAuth() as any;
   const offlineState = useFaceOfflineState(user?.id);
   const { hasPermission, requestPermission } = useCameraPermission();
@@ -209,6 +211,11 @@ const AttendanceScreen: React.FC = ({ navigation }: any) => {
             : undefined,
       });
 
+      if(response?.queued===true){
+        setIsScanning(false);
+        Alert.alert("Pending verification","Your scan is stored on this phone. The server must verify your identity before attendance can be accepted.");
+        return;
+      }
       if (response?.match === true) {
         queryClient.invalidateQueries({
           queryKey: ["student", "attendance", "history"],
@@ -259,9 +266,11 @@ const AttendanceScreen: React.FC = ({ navigation }: any) => {
     }
   };
 
+  const [previewSize,setPreviewSize] = useState({width:0,height:0});
   const { device, frameOutput, livenessPrompt } = useFaceRecognition({
     mode: "recognize",
     captureOwner: user?.id,
+    previewSize,
     autoScan: isScanning,
     minIntervalMs: 700,
     onEmbedding: handleEmbedding,
@@ -278,16 +287,21 @@ const AttendanceScreen: React.FC = ({ navigation }: any) => {
 
   if (isScanning) {
     return (
-      <View style={styles.container}>
+      <View style={styles.container} onLayout={event => setPreviewSize(event.nativeEvent.layout)}>
         <StatusBar barStyle="light-content" />
         {device && (
           <Camera
             style={StyleSheet.absoluteFill}
             device={device}
             isActive={isScanning}
-            outputs={[frameOutput]}
+            outputs={[frameOutput]} resizeMode="cover"
           />
         )}
+        <View style={styles.scanFrameWrap} pointerEvents="none">
+          <View style={styles.scanFrame} />
+        </View>
+
+        <View style={[styles.scanHud,{paddingTop:insets.top+8}]}>
         <View style={styles.scanTopBar}>
           <TouchableOpacity
             onPress={() => setIsScanning(false)}
@@ -299,18 +313,15 @@ const AttendanceScreen: React.FC = ({ navigation }: any) => {
           <View style={{ width: 26 }} />
         </View>
 
-        <View style={styles.scanFrameWrap} pointerEvents="none">
-          <View style={styles.scanFrame} />
-        </View>
-
-        <View style={styles.scanBottom}>
+        <ScrollView style={{maxHeight: Math.max(96,(previewSize.height-320)/2-insets.top-80)}} contentContainerStyle={styles.scanMessage}>
           {isProcessing ? (
-            <ActivityIndicator size="large" color="#fff" />
+            <View style={{alignItems:"center",gap:8}}><ActivityIndicator size="small" color="#fff" /><Text style={styles.scanPromptText}>Checking your face and attendance…</Text></View>
           ) : (
-            <Text style={styles.scanBottomText}>
+            <Text accessibilityLiveRegion="polite" style={styles.scanPromptText}>
               {livenessPrompt}
             </Text>
           )}
+        </ScrollView>
         </View>
       </View>
     );
@@ -474,12 +485,8 @@ const styles = StyleSheet.create({
     textAlign: "center",
     paddingVertical: spacing.lg,
   },
+  scanHud: {position:"absolute",top:0,left:0,right:0,zIndex:2,paddingHorizontal:16,paddingBottom:8},
   scanTopBar: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    paddingTop: 52,
     paddingBottom: spacing.md,
     paddingHorizontal: spacing.md,
     flexDirection: "row",
@@ -500,14 +507,14 @@ const styles = StyleSheet.create({
     borderWidth: 3,
     borderColor: "rgba(255,255,255,0.85)",
   },
-  scanBottom: {
-    position: "absolute",
-    bottom: 40,
-    left: 20,
-    right: 20,
+  scanMessage: {
+    padding: 14,
+    marginTop: 8,
+    borderRadius: 16,
+    backgroundColor: "rgba(0,0,0,0.85)",
     alignItems: "center",
   },
-  scanBottomText: { color: "#fff", fontSize: 15 },
+  scanPromptText: { color: "#fff", fontSize: 17,lineHeight:24,textAlign:"center",fontWeight:"600" },
 });
 
 export default AttendanceScreen;
